@@ -46,6 +46,17 @@ export function DonorCard({ donor, onViewOnMap, highlighted = false }: DonorCard
                 {t('verifiedBadge')}
               </span>
             )}
+            {donor.is_eligible === false ? (
+              <span className="badge badge-warning">
+                {lang === 'bn'
+                  ? `বিরতি (${donor.days_remaining ?? ''} দিন বাকি)`
+                  : `Cooldown (${donor.days_remaining ?? ''}d left)`}
+              </span>
+            ) : (
+              <span className="badge badge-success">
+                {lang === 'bn' ? 'রক্তদানের উপযুক্ত (৯০+ দিন)' : 'Eligible (90+ days)'}
+              </span>
+            )}
           </div>
         </div>
 

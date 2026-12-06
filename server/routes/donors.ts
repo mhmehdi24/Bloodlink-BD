@@ -45,6 +45,40 @@ interface DonorRow {
   updated_at: string;
 }
 
+const MIN_DONATION_INTERVAL_DAYS = 90;
+
+export function computeDonationEligibility(lastDonationDate: string | null) {
+  if (!lastDonationDate) {
+    return {
+      is_eligible: true,
+      days_since_last_donation: null as number | null,
+      days_remaining: 0,
+    };
+  }
+  const parsedMs = Date.parse(lastDonationDate);
+  if (Number.isNaN(parsedMs)) {
+    return {
+      is_eligible: true,
+      days_since_last_donation: null as number | null,
+      days_remaining: 0,
+    };
+  }
+  const diffDays = Math.floor((Date.now() - parsedMs) / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) {
+    return {
+      is_eligible: true,
+      days_since_last_donation: 0,
+      days_remaining: 0,
+    };
+  }
+  const eligible = diffDays >= MIN_DONATION_INTERVAL_DAYS;
+  return {
+    is_eligible: eligible,
+    days_since_last_donation: diffDays,
+    days_remaining: eligible ? 0 : MIN_DONATION_INTERVAL_DAYS - diffDays,
+  };
+}
+
 function toPublicDonor(row: DonorRow, hospitalLat?: number, hospitalLng?: number) {
   const { approxLat, approxLng } = obfuscateDonorCoordinates(
     row.id,
@@ -65,6 +99,8 @@ function toPublicDonor(row: DonorRow, hospitalLat?: number, hospitalLng?: number
     );
   }
 
+  const eligibility = computeDonationEligibility(row.last_donation_date);
+
   return {
     id: row.id,
     full_name: row.full_name,
@@ -80,6 +116,9 @@ function toPublicDonor(row: DonorRow, hospitalLat?: number, hospitalLng?: number
     approx_lng: approxLng,
     approx_distance_km: approxDistanceKm,
     last_donation_date: row.last_donation_date,
+    is_eligible: eligibility.is_eligible,
+    days_since_last_donation: eligibility.days_since_last_donation,
+    days_remaining: eligibility.days_remaining,
     donation_type: row.donation_type,
     availability: row.availability,
     is_verified: Boolean(row.is_verified),
@@ -102,6 +141,7 @@ router.get('/', (req, res) => {
     hospital_lat,
     hospital_lng,
     max_km,
+    eligible_only,
   } = req.query;
 
   const conditions: string[] = [
@@ -161,6 +201,10 @@ router.get('/', (req, res) => {
   let results = rows.map((row) =>
     toPublicDonor(row, hasHospital ? hLat : undefined, hasHospital ? hLng : undefined)
   );
+
+  if (eligible_only === '1' || eligible_only === 'true') {
+    results = results.filter((d) => d.is_eligible);
+  }
 
   if (hasHospital) {
     if (typeof maxKmNum === 'number' && Number.isFinite(maxKmNum) && maxKmNum > 0) {

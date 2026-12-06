@@ -21,6 +21,7 @@ export function NearbyDonorsPage() {
   const [hospitalLng, setHospitalLng] = useState(initialLng);
   const [radiusKm, setRadiusKm] = useState<number>(10);
   const [bloodGroup, setBloodGroup] = useState(initialBlood);
+  const [eligibleOnly, setEligibleOnly] = useState(false);
   const [donors, setDonors] = useState<PublicDonorPin[]>([]);
   const [selectedDonor, setSelectedDonor] = useState<PublicDonorPin | null>(null);
   const [loading, setLoading] = useState(true);
@@ -36,6 +37,7 @@ export function NearbyDonorsPage() {
         max_km: String(radiusKm),
       });
       if (bloodGroup) qs.set('blood_group', bloodGroup);
+      if (eligibleOnly) qs.set('eligible_only', '1');
 
       const data = await apiFetch<{ donors: PublicDonorPin[] }>(
         `/donors?${qs.toString()}`
@@ -50,7 +52,7 @@ export function NearbyDonorsPage() {
     } finally {
       setLoading(false);
     }
-  }, [hospitalLat, hospitalLng, radiusKm, bloodGroup, initialDonorId]);
+  }, [hospitalLat, hospitalLng, radiusKm, bloodGroup, eligibleOnly, initialDonorId]);
 
   useEffect(() => {
     fetchNearby();
@@ -105,6 +107,21 @@ export function NearbyDonorsPage() {
                 </label>
               ))}
             </div>
+          </div>
+
+          <div className="field" style={{ justifyContent: 'flex-end' }}>
+            <label className="choice-label">
+              <input
+                type="checkbox"
+                checked={eligibleOnly}
+                onChange={(e) => setEligibleOnly(e.target.checked)}
+              />
+              <span>
+                {lang === 'bn'
+                  ? 'শুধুমাত্র উপযুক্ত দাতা (৯০+ দিন)'
+                  : 'Eligible only (90+ days)'}
+              </span>
+            </label>
           </div>
         </div>
 

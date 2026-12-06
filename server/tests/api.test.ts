@@ -300,3 +300,48 @@ test('Sample test data seeding works cleanly for donor search', () => {
   const after = (db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c;
   assert.equal(after, 14);
 });
+
+test('Security headers, rate-limit headers, and 90-day eligibility filter', async () => {
+  const healthRes = await fetch(`${baseUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.ok(healthRes.headers.get('ratelimit-limit'));
+
+  // Register a donor who donated 10 days ago (ineligible under 90-day rule)
+  const tenDaysAgo = new Date(Date.now() - 10 * 86400000).toISOString().slice(0, 10);
+  const recentReg = await reqJson('/auth/register-donor', {
+    method: 'POST',
+    body: {
+      full_name: 'Recent Donor',
+      blood_group: 'A-',
+      phone: '01755555555',
+      whatsapp: '01755555555',
+      division: 'Dhaka',
+      district: 'Dhaka',
+      upazila: 'Savar',
+      full_address_private: 'Savar Bazar',
+      latitude: 23.8583,
+      longitude: 90.2667,
+      last_donation_date: tenDaysAgo,
+      donation_type: 'free',
+      availability: 'available',
+      public_consent: true,
+      password: 'password123',
+    },
+  });
+  assert.equal(recentReg.status, 201);
+
+  const allAMinus = await reqJson('/donors?blood_group=A-');
+  const recentEntry = allAMinus.data.donors.find(
+    (d: { full_name: string }) => d.full_name === 'Recent Donor'
+  );
+  assert.ok(recentEntry);
+  assert.equal(recentEntry.is_eligible, false);
+  assert.ok(recentEntry.days_remaining >= 79 && recentEntry.days_remaining <= 81);
+
+  const eligibleOnly = await reqJson('/donors?blood_group=A-&eligible_only=1');
+  const foundInEligible = eligibleOnly.data.donors.find(
+    (d: { full_name: string }) => d.full_name === 'Recent Donor'
+  );
+  assert.equal(foundInEligible, undefined);
+});

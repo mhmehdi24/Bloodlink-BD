@@ -11,8 +11,14 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
 
+const DEV_JWT_FALLBACK = 'bloodlink-bd-dev-secret-key-2026-change-in-prod';
+
 function getJwtSecret(): string {
-  return process.env.JWT_SECRET || 'bloodlink-bd-dev-secret-key-2026-change-in-prod';
+  const secret = process.env.JWT_SECRET?.trim();
+  if (process.env.NODE_ENV === 'production' && (!secret || secret === DEV_JWT_FALLBACK)) {
+    throw new Error('JWT_SECRET must be set to a strong unique secret in production.');
+  }
+  return secret || DEV_JWT_FALLBACK;
 }
 
 export function signAuthToken(payload: AuthUser): string {

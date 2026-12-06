@@ -130,6 +130,11 @@ export function DonorDashboardPage() {
 
   const mapCenter = getLocationCenter(loc.division, loc.district);
 
+  const daysSinceDonation = lastDonationDate
+    ? Math.floor((Date.now() - Date.parse(lastDonationDate)) / (1000 * 60 * 60 * 24))
+    : null;
+  const isEligibleNow = daysSinceDonation === null || daysSinceDonation >= 90;
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setMessage('');
@@ -274,6 +279,13 @@ export function DonorDashboardPage() {
       {message && (
         <div className="alert alert-success" role="status">
           {message}
+        </div>
+      )}
+      {!isEligibleNow && daysSinceDonation !== null && (
+        <div className="alert alert-warning" role="status">
+          {lang === 'bn'
+            ? `স্বাস্থ্য সুরক্ষা তথ্য: আপনি ${daysSinceDonation} দিন আগে রক্ত দিয়েছেন। পরবর্তী রক্তদানের জন্য ৯০ দিন পূর্ণ হতে আরও ${90 - daysSinceDonation} দিন বাকি আছে।`
+            : `Health Notice: Your last donation was ${daysSinceDonation} days ago. ${90 - daysSinceDonation} days remaining before the recommended 90-day interval.`}
         </div>
       )}
       {error && (

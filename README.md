@@ -2,41 +2,19 @@
 
 **রক্ত খুঁজুন, জীবন বাঁচান** (*Find Blood Donors Near You*)
 
-A simple, mobile-first, bilingual (Bangla default + English toggle) blood donor finder web application for Bangladesh built with React, TypeScript, Express, SQLite (`node:sqlite`), and Google Maps JavaScript API.
+A simple, mobile-first, bilingual (Bangla default + English toggle) blood donor finder web application for Bangladesh built with React, TypeScript, Express, SQLite (`node:sqlite`), and Leaflet / OpenStreetMap (with optional Google Maps JavaScript API support).
 
 ---
 
 ## Features
 
 - **Bilingual UI (Bangla default, English option)**: Simple, large-button interface designed for ordinary users in Bangladesh.
-- **Donor Registration & Authentication**: Personal info, Bangladesh Division/District/Upazila/Area, private full address, interactive Google Map marker placement + GPS current location, donation type (Free / Compensated), availability, and public consent.
-- **Patient / Guardian Blood Request**: Submit detailed blood requests with hospital Google Maps pin and directly jump to nearby donors.
-- **Emergency Blood Requests**: Quick emergency request posting and live active requests feed (protecting private patient identity and medical conditions).
-- **Donor Search & Google Maps Nearby Finder**:
-  - Filter by Blood Group, Division, District, Upazila, Area, and optional Hospital distance.
-  - Real interactive Google Map showing Hospital pin and approximate donor pins within `5 km`, `10 km`, `20 km`, or `50 km`, sorted nearest-first.
-  - Distances are straight-line Haversine approximations and clearly labeled as approximate (not driving distance).
-  - Privacy-by-design: Exact residential coordinates and private addresses are never exposed publicly.
-- **Donor Dashboard**: Update profile, edit map pin, toggle availability, respond to incoming requests (Accept/Reject + optional exact meeting location sharing), and manage donation history.
-- **Admin Panel**: Verify/unverify donors, edit or remove donor records, remove fake requests, and manage user accounts.
-
----
-
-## Google Maps API Configuration
-
-Google Maps is a core feature of BloodLink. To load the interactive map:
-
-1. Open [Google Cloud Console](https://console.cloud.google.com/apis/credentials).
-2. Create or select a project and enable **Maps JavaScript API**.
-3. Create an API key (optionally restrict it to your domain / `http://localhost:5173/*`).
-4. Open `bloodlink/.env` and set:
-   ```env
-   VITE_GOOGLE_MAPS_API_KEY=YOUR_GOOGLE_MAPS_API_KEY
-   GOOGLE_MAPS_API_KEY=YOUR_GOOGLE_MAPS_API_KEY
-   ```
-5. Restart the dev server (`npm run dev`).
-
-*(If you don't have `.env` configured yet, the map component also displays an inline input box where you can paste a temporary Google Maps API key for testing.)*
+- **Zero-Key Interactive Maps (+ Optional Google Maps)**: Works out of the box with Leaflet + OpenStreetMap (no API key needed) and automatically upgrades to Google Maps JavaScript API if `VITE_GOOGLE_MAPS_API_KEY` is configured.
+- **Donor Registration & Authentication**: Personal info, Bangladesh Division/District/Upazila, private full address, interactive map marker placement + GPS current location, donation type (Free / Compensated), availability, and public consent.
+- **90-Day Donation Eligibility Indicator**: Automatically computes days since last blood donation and provides an `Eligible only (90+ days)` filter.
+- **Patient / Guardian Blood Request & Emergency Requests**: Submit urgent blood requests with hospital pin and view active requests while protecting private patient identity and medical conditions.
+- **Nearby Donors Map**: Pin a hospital on the map and filter available donors within `5 km`, `10 km`, `20 km`, or `50 km`, sorted nearest-first with straight-line approximation notices and privacy-protected donor pins.
+- **Donor Dashboard & Admin Panel**: Manage profile, map location, availability, incoming blood request responses, donation history, donor verification, and moderation.
 
 ---
 
@@ -52,13 +30,27 @@ npm run dev
 - Backend API: `http://localhost:4000`
 - Database: `bloodlink/data/bloodlink.db` (auto-created on startup with all 6 tables)
 
-### Default Admin Credentials (from `.env`)
-- **Phone**: `01700000000`
-- **Password**: `Admin@BloodLink2026`
+### Production Deployment Checklist
+
+1. **Set strong secrets** in `.env`:
+   - `NODE_ENV=production`
+   - `JWT_SECRET` (long random string)
+   - `GEO_PRIVACY_SALT` (long random string)
+   - `ADMIN_PASSWORD` (strong admin password)
+2. **Disable sample test data** in production:
+   - Set `SKIP_DEMO_SEED=1` so dummy test donors are not created.
+3. **Host with HTTPS + Persistent Storage**:
+   - Browser GPS (`navigator.geolocation`) requires HTTPS in production.
+   - Host on a server/container with a persistent disk volume for `data/bloodlink.db` (e.g., VPS, Railway/Render persistent disk), rather than stateless serverless functions.
+4. **Build & Start**:
+   ```bash
+   npm run build
+   NODE_ENV=production npm start
+   ```
 
 ---
 
-## Running Tests & Build Verification
+## Running Tests
 
 ```bash
 npm run test:api

@@ -19,6 +19,7 @@ export function FindDonorsPage() {
     district: searchParams.get('district') || '',
     upazila: searchParams.get('upazila') || '',
   });
+  const [eligibleOnly, setEligibleOnly] = useState(false);
   const [showHospitalMap, setShowHospitalMap] = useState(false);
   const [hospitalCoords, setHospitalCoords] = useState<{
     lat: number | null;
@@ -38,6 +39,7 @@ export function FindDonorsPage() {
       if (loc.division) qs.set('division', loc.division);
       if (loc.district) qs.set('district', loc.district);
       if (loc.upazila) qs.set('upazila', loc.upazila);
+      if (eligibleOnly) qs.set('eligible_only', '1');
       if (hospitalCoords.lat !== null && hospitalCoords.lng !== null) {
         qs.set('hospital_lat', String(hospitalCoords.lat));
         qs.set('hospital_lng', String(hospitalCoords.lng));
@@ -52,7 +54,7 @@ export function FindDonorsPage() {
     } finally {
       setLoading(false);
     }
-  }, [bloodGroup, loc, hospitalCoords]);
+  }, [bloodGroup, loc, eligibleOnly, hospitalCoords]);
 
   useEffect(() => {
     fetchDonors();
@@ -72,6 +74,7 @@ export function FindDonorsPage() {
   const handleReset = () => {
     setBloodGroup('');
     setLoc({ division: '', district: '', upazila: '' });
+    setEligibleOnly(false);
     setHospitalCoords({ lat: null, lng: null });
     setSearchParams({});
   };
@@ -118,6 +121,21 @@ export function FindDonorsPage() {
                 onChange={setLoc}
                 allowAll
               />
+            </div>
+
+            <div style={{ marginBottom: '0.85rem' }}>
+              <label className="choice-label">
+                <input
+                  type="checkbox"
+                  checked={eligibleOnly}
+                  onChange={(e) => setEligibleOnly(e.target.checked)}
+                />
+                <span>
+                  {t('langToggle') === 'English'
+                    ? 'শুধুমাত্র রক্তদানের উপযুক্ত দাতা দেখান (৯০+ দিন পূর্ণ)'
+                    : 'Eligible donors only (90+ days since last donation)'}
+                </span>
+              </label>
             </div>
 
             <div

@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 
 const EARTH_RADIUS_KM = 6371;
-const PRIVACY_SALT = process.env.GEO_PRIVACY_SALT || 'bloodlink-bd-geo-privacy-v1';
+const DEV_SALT_FALLBACK = 'bloodlink-bd-geo-privacy-v1';
+
+function getPrivacySalt(): string {
+  const salt = process.env.GEO_PRIVACY_SALT?.trim();
+  if (process.env.NODE_ENV === 'production' && (!salt || salt === DEV_SALT_FALLBACK)) {
+    throw new Error('GEO_PRIVACY_SALT must be set to a strong unique value in production.');
+  }
+  return salt || DEV_SALT_FALLBACK;
+}
 
 function toRad(deg: number): number {
   return (deg * Math.PI) / 180;
@@ -39,7 +47,7 @@ export function obfuscateDonorCoordinates(
   exactLng: number
 ): { approxLat: number; approxLng: number } {
   const digest = crypto
-    .createHmac('sha256', PRIVACY_SALT)
+    .createHmac('sha256', getPrivacySalt())
     .update(`donor:${donorId}`)
     .digest();
 

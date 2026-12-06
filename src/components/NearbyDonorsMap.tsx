@@ -22,6 +22,9 @@ export interface PublicDonorPin {
   approx_lng: number;
   approx_distance_km: number | null;
   last_donation_date: string | null;
+  is_eligible?: boolean;
+  days_since_last_donation?: number | null;
+  days_remaining?: number;
   donation_type: 'free' | 'compensated';
   availability: 'available' | 'unavailable';
   is_verified: boolean;
