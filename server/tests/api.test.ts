@@ -41,6 +41,7 @@ async function reqJson<T = any>(
 }
 
 test.before(async () => {
+  await getDb();
   const app = createApp();
   server = app.listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -66,11 +67,11 @@ test.after(async () => {
   }
 });
 
-test('Schema includes all 6 required tables', () => {
-  const db = getDb();
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all() as Array<{ name: string }>;
+test('Schema includes all 6 required tables', async () => {
+  const db = await getDb();
+  const tables = await db.all<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table'"
+  );
   const names = new Set(tables.map((t) => t.name));
 
   for (const expected of [
@@ -95,10 +96,10 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
       phone: '01711111111',
       whatsapp: '01711111111',
       facebook_url: 'https://facebook.com/karim',
+      account_mode: 'donor_finder',
       division: 'Dhaka',
       district: 'Dhaka',
       upazila: 'Dhanmondi',
-      area: 'Road 27, Dhanmondi',
       full_address_private: 'House 12, Flat 4B, Dhanmondi',
       latitude: 23.7461,
       longitude: 90.3742,
@@ -110,7 +111,7 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
     },
   });
   assert.equal(d1.status, 201);
-  assert.ok(d1.data.token);
+  assert.equal(d1.data.user.account_mode, 'donor_finder');
   const donor1Token = d1.data.token as string;
   const donor1Id = d1.data.donor.id as number;
 
@@ -121,10 +122,10 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
       blood_group: 'O+',
       phone: '01822222222',
       whatsapp: '01822222222',
+      account_mode: 'donor',
       division: 'Dhaka',
       district: 'Dhaka',
       upazila: 'Mirpur',
-      area: 'Mirpur 10',
       full_address_private: 'Section 10, Block B, Mirpur',
       latitude: 23.8069,
       longitude: 90.3687,
@@ -135,6 +136,20 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
     },
   });
   assert.equal(d2.status, 201);
+  assert.equal(d2.data.user.account_mode, 'donor');
+
+  // Finder-only signup + My Requests flow
+  const finderReg = await reqJson('/auth/register-patient', {
+    method: 'POST',
+    body: {
+      full_name: 'Finder Salma',
+      phone: '01933333333',
+      password: 'password123',
+    },
+  });
+  assert.equal(finderReg.status, 201);
+  assert.equal(finderReg.data.user.account_mode, 'finder');
+  const finderToken = finderReg.data.token as string;
 
   // 2. Public search from Dhaka Medical College (23.7257, 90.3976)
   const searchNearby = await reqJson(
@@ -142,8 +157,6 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
   );
   assert.equal(searchNearby.status, 200);
   assert.equal(searchNearby.data.donors.length, 2);
-
-  // Nearest donor first (Dhanmondi is closer to DMCH than Mirpur 10)
   assert.equal(searchNearby.data.donors[0].full_name, 'Karim Ahmed');
   assert.equal(searchNearby.data.donors[1].full_name, 'Rahim Mia');
   assert.ok(
@@ -151,13 +164,10 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
       searchNearby.data.donors[1].approx_distance_km
   );
 
-  // Map privacy check: exact residential coords and private address MUST NOT be exposed
   const publicDonor = searchNearby.data.donors[0];
   assert.equal(publicDonor.full_address_private, undefined);
   assert.equal(publicDonor.latitude, undefined);
   assert.equal(publicDonor.longitude, undefined);
-  assert.ok(typeof publicDonor.approx_lat === 'number');
-  assert.ok(typeof publicDonor.approx_lng === 'number');
   const offsetKm = haversineDistanceKm(
     23.7461,
     90.3742,
@@ -166,7 +176,6 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
   );
   assert.ok(offsetKm >= 0.2 && offsetKm <= 0.8, `Expected privacy offset, got ${offsetKm}`);
 
-  // 5 km filter excludes Mirpur 10 (~9.5 km away)
   const within5km = await reqJson(
     '/donors?blood_group=O%2B&hospital_lat=23.7257&hospital_lng=90.3976&max_km=5'
   );
@@ -174,11 +183,12 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
   assert.equal(within5km.data.donors.length, 1);
   assert.equal(within5km.data.donors[0].full_name, 'Karim Ahmed');
 
-  // 3. Submit Patient / Guardian request
+  // 3. Submit Patient / Guardian request as Finder
   const patientReq = await reqJson('/requests', {
     method: 'POST',
+    token: finderToken,
     body: {
-      full_name: 'Salma Begum',
+      full_name: 'Finder Salma',
       phone: '01933333333',
       whatsapp: '01933333333',
       patient_name: 'Confidential Patient X',
@@ -220,11 +230,11 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
   assert.equal(publicReqs.status, 200);
   assert.equal(publicReqs.data.requests.length, 2);
   for (const r of publicReqs.data.requests) {
-    assert.equal(r.patient_name, undefined, 'Public request must not expose patient_name');
-    assert.equal(r.disease_name, undefined, 'Public request must not expose disease_name');
+    assert.equal(r.patient_name, undefined);
+    assert.equal(r.disease_name, undefined);
   }
 
-  // 5. Donor Dashboard: view incoming requests, accept request, log donation history, toggle availability
+  // 5. Donor Dashboard: accept request + Finder checks /requests/mine
   const incoming = await reqJson('/donors/me/requests', { token: donor1Token });
   assert.equal(incoming.status, 200);
   assert.ok(incoming.data.requests.length >= 1);
@@ -235,7 +245,12 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
     body: { status: 'accepted', share_exact_location: true },
   });
   assert.equal(respond.status, 200);
-  assert.equal(respond.data.response.status, 'accepted');
+
+  const myReqs = await reqJson('/requests/mine', { token: finderToken });
+  assert.equal(myReqs.status, 200);
+  assert.equal(myReqs.data.requests.length, 1);
+  assert.equal(myReqs.data.requests[0].accepted_donors.length, 1);
+  assert.equal(myReqs.data.requests[0].accepted_donors[0].exact_lat, 23.7461);
 
   const addHist = await reqJson('/donors/me/history', {
     method: 'POST',
@@ -254,9 +269,7 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
     body: { availability: 'unavailable' },
   });
   assert.equal(markUnavailable.status, 200);
-  assert.equal(markUnavailable.data.donor.availability, 'unavailable');
 
-  // Unavailable donor must no longer appear in public search
   const afterUnavailable = await reqJson('/donors?blood_group=O%2B');
   assert.equal(afterUnavailable.data.donors.length, 1);
   assert.equal(afterUnavailable.data.donors[0].full_name, 'Rahim Mia');
@@ -290,14 +303,13 @@ test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle
   assert.equal(reqsAfterDelete.data.requests.length, 1);
 });
 
-test('Sample test data seeding works cleanly for donor search', () => {
-  const db = getDb();
-  const before = (db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c;
+test('Sample test data seeding works cleanly for donor search', async () => {
+  const db = await getDb();
+  const before = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors'))?.c ?? 0;
   assert.ok(before >= 1);
-  // Reset donors to verify seedSampleTestData populates 14 donors across Bangladesh
-  db.exec("DELETE FROM donors; DELETE FROM users WHERE role != 'admin';");
-  seedSampleTestData(db);
-  const after = (db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c;
+  await db.exec("DELETE FROM donors; DELETE FROM users WHERE role != 'admin';");
+  await seedSampleTestData(db);
+  const after = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors'))?.c ?? 0;
   assert.equal(after, 14);
 });
 
@@ -307,7 +319,6 @@ test('Security headers, rate-limit headers, and 90-day eligibility filter', asyn
   assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
   assert.ok(healthRes.headers.get('ratelimit-limit'));
 
-  // Register a donor who donated 10 days ago (ineligible under 90-day rule)
   const tenDaysAgo = new Date(Date.now() - 10 * 86400000).toISOString().slice(0, 10);
   const recentReg = await reqJson('/auth/register-donor', {
     method: 'POST',

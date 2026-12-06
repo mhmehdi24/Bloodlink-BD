@@ -7,6 +7,7 @@ export interface AuthUser {
   phone: string;
   email: string | null;
   role: 'donor' | 'patient' | 'admin';
+  account_mode?: 'donor' | 'finder' | 'donor_finder' | 'admin';
 }
 
 export interface DonorProfile {

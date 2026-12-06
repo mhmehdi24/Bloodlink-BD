@@ -18,8 +18,8 @@ import { isValidCoordinates } from '../utils/geo.ts';
 
 const router = Router();
 
-router.post('/register-donor', (req, res) => {
-  const db = getDb();
+router.post('/register-donor', async (req, res) => {
+  const db = await getDb();
   const body = req.body ?? {};
 
   const fullName = sanitizeText(body.full_name, 120);
@@ -29,6 +29,8 @@ router.post('/register-donor', (req, res) => {
   const facebookUrl = normalizeUrl(body.facebook_url);
   const email = sanitizeText(body.email, 120).toLowerCase() || null;
   const password = typeof body.password === 'string' ? body.password : '';
+  const accountMode =
+    body.account_mode === 'donor' ? 'donor' : 'donor_finder';
 
   const division = sanitizeText(body.division, 60);
   const district = sanitizeText(body.district, 60);
@@ -69,7 +71,7 @@ router.post('/register-donor', (req, res) => {
     return;
   }
   if (!isValidCoordinates(latitude, longitude)) {
-    res.status(400).json({ error: 'Please select a valid location on Google Maps' });
+    res.status(400).json({ error: 'Please select a valid location on the map' });
     return;
   }
   if (password.length < 6) {
@@ -77,18 +79,14 @@ router.post('/register-donor', (req, res) => {
     return;
   }
 
-  const existingPhone = db
-    .prepare('SELECT id FROM users WHERE phone = ?')
-    .get(phone);
+  const existingPhone = await db.get('SELECT id FROM users WHERE phone = ?', [phone]);
   if (existingPhone) {
     res.status(409).json({ error: 'An account with this phone number already exists' });
     return;
   }
 
   if (email) {
-    const existingEmail = db
-      .prepare('SELECT id FROM users WHERE email = ?')
-      .get(email);
+    const existingEmail = await db.get('SELECT id FROM users WHERE email = ?', [email]);
     if (existingEmail) {
       res.status(409).json({ error: 'An account with this email already exists' });
       return;
@@ -98,78 +96,89 @@ router.post('/register-donor', (req, res) => {
   const passwordHash = bcrypt.hashSync(password, 10);
 
   try {
-    db.exec('BEGIN');
-    const userResult = db
-      .prepare(
-        `INSERT INTO users (full_name, phone, email, password_hash, role, is_active)
-         VALUES (?, ?, ?, ?, 'donor', 1)`
-      )
-      .run(fullName, phone, email, passwordHash);
+    const created = await db.transaction(async (tx) => {
+      const userResult = await tx.run(
+        `INSERT INTO users (full_name, phone, email, password_hash, role, account_mode, is_active)
+         VALUES (?, ?, ?, ?, 'donor', ?, 1)`,
+        [fullName, phone, email, passwordHash, accountMode]
+      );
 
-    const userId = Number(userResult.lastInsertRowid);
+      const userId = userResult.lastInsertRowid;
 
-    const donorResult = db
-      .prepare(
+      const donorResult = await tx.run(
         `INSERT INTO donors (
           user_id, full_name, blood_group, phone, whatsapp, facebook_url,
           division, district, upazila, area, full_address_private,
           latitude, longitude, last_donation_date, donation_type,
           availability, public_consent, is_verified
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        userId,
-        fullName,
-        bloodGroup,
-        phone,
-        whatsapp,
-        facebookUrl,
-        division,
-        district,
-        upazila,
-        area,
-        fullAddressPrivate,
-        latitude,
-        longitude,
-        lastDonationDate,
-        donationType,
-        availability,
-        publicConsent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        [
+          userId,
+          fullName,
+          bloodGroup,
+          phone,
+          whatsapp,
+          facebookUrl,
+          division,
+          district,
+          upazila,
+          area,
+          fullAddressPrivate,
+          latitude,
+          longitude,
+          lastDonationDate,
+          donationType,
+          availability,
+          publicConsent,
+        ]
       );
 
-    if (lastDonationDate) {
-      db.prepare(
-        `INSERT INTO donation_history (donor_id, donation_date, hospital_name, units, notes)
-         VALUES (?, ?, ?, 1, ?)`
-      ).run(
-        Number(donorResult.lastInsertRowid),
-        lastDonationDate,
-        'Previous donation (recorded at registration)',
-        'Initial record'
-      );
-    }
+      if (lastDonationDate) {
+        await tx.run(
+          `INSERT INTO donation_history (donor_id, donation_date, hospital_name, units, notes)
+           VALUES (?, ?, ?, 1, ?)`,
+          [
+            donorResult.lastInsertRowid,
+            lastDonationDate,
+            'Previous donation (recorded at registration)',
+            'Initial record',
+          ]
+        );
+      }
 
-    db.exec('COMMIT');
+      const donor = await tx.get('SELECT * FROM donors WHERE id = ?', [
+        donorResult.lastInsertRowid,
+      ]);
 
-    const token = signAuthToken({ userId, role: 'donor', phone });
-    const donor = db
-      .prepare('SELECT * FROM donors WHERE id = ?')
-      .get(Number(donorResult.lastInsertRowid));
+      return { userId, donor };
+    });
+
+    const token = signAuthToken({
+      userId: created.userId,
+      role: 'donor',
+      phone,
+    });
 
     res.status(201).json({
       token,
-      user: { id: userId, full_name: fullName, phone, email, role: 'donor' },
-      donor,
+      user: {
+        id: created.userId,
+        full_name: fullName,
+        phone,
+        email,
+        role: 'donor',
+        account_mode: accountMode,
+      },
+      donor: created.donor,
     });
   } catch (err) {
-    db.exec('ROLLBACK');
     console.error('Donor registration error:', err);
     res.status(500).json({ error: 'Failed to register donor' });
   }
 });
 
-router.post('/register-patient', (req, res) => {
-  const db = getDb();
+router.post('/register-patient', async (req, res) => {
+  const db = await getDb();
   const body = req.body ?? {};
 
   const fullName = sanitizeText(body.full_name, 120);
@@ -190,31 +199,46 @@ router.post('/register-patient', (req, res) => {
     return;
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE phone = ?').get(phone);
+  const existing = await db.get('SELECT id FROM users WHERE phone = ?', [phone]);
   if (existing) {
     res.status(409).json({ error: 'An account with this phone number already exists' });
     return;
   }
 
-  const passwordHash = bcrypt.hashSync(password, 10);
-  const result = db
-    .prepare(
-      `INSERT INTO users (full_name, phone, email, password_hash, role, is_active)
-       VALUES (?, ?, ?, ?, 'patient', 1)`
-    )
-    .run(fullName, phone, email, passwordHash);
+  if (email) {
+    const existingEmail = await db.get('SELECT id FROM users WHERE email = ?', [email]);
+    if (existingEmail) {
+      res.status(409).json({ error: 'An account with this email already exists' });
+      return;
+    }
+  }
 
-  const userId = Number(result.lastInsertRowid);
+  const passwordHash = bcrypt.hashSync(password, 10);
+  const result = await db.run(
+    `INSERT INTO users (full_name, phone, email, password_hash, role, account_mode, is_active)
+     VALUES (?, ?, ?, ?, 'patient', 'finder', 1)`,
+    [fullName, phone, email, passwordHash]
+  );
+
+  const userId = result.lastInsertRowid;
   const token = signAuthToken({ userId, role: 'patient', phone });
 
   res.status(201).json({
     token,
-    user: { id: userId, full_name: fullName, phone, email, role: 'patient' },
+    user: {
+      id: userId,
+      full_name: fullName,
+      phone,
+      email,
+      role: 'patient',
+      account_mode: 'finder',
+    },
+    donor: null,
   });
 });
 
-router.post('/login', (req, res) => {
-  const db = getDb();
+router.post('/login', async (req, res) => {
+  const db = await getDb();
   const body = req.body ?? {};
   const identifier = sanitizeText(body.identifier || body.phone || body.email, 120);
   const password = typeof body.password === 'string' ? body.password : '';
@@ -225,21 +249,19 @@ router.post('/login', (req, res) => {
   }
 
   const normalizedPhone = normalizeBdPhone(identifier);
-  const user = db
-    .prepare(
-      `SELECT * FROM users WHERE phone = ? OR lower(email) = lower(?) LIMIT 1`
-    )
-    .get(normalizedPhone, identifier) as
-    | {
-        id: number;
-        full_name: string;
-        phone: string;
-        email: string | null;
-        password_hash: string;
-        role: 'donor' | 'patient' | 'admin';
-        is_active: number;
-      }
-    | undefined;
+  const user = await db.get<{
+    id: number;
+    full_name: string;
+    phone: string;
+    email: string | null;
+    password_hash: string;
+    role: 'donor' | 'patient' | 'admin';
+    account_mode: string;
+    is_active: number;
+  }>(`SELECT * FROM users WHERE phone = ? OR lower(email) = lower(?) LIMIT 1`, [
+    normalizedPhone,
+    identifier,
+  ]);
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
     res.status(401).json({ error: 'Invalid credentials' });
@@ -259,7 +281,7 @@ router.post('/login', (req, res) => {
 
   const donor =
     user.role === 'donor'
-      ? db.prepare('SELECT * FROM donors WHERE user_id = ?').get(user.id)
+      ? await db.get('SELECT * FROM donors WHERE user_id = ?', [user.id])
       : null;
 
   res.json({
@@ -270,29 +292,28 @@ router.post('/login', (req, res) => {
       phone: user.phone,
       email: user.email,
       role: user.role,
+      account_mode: user.account_mode || (user.role === 'patient' ? 'finder' : 'donor_finder'),
     },
     donor,
   });
 });
 
-router.get('/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const user = db
-    .prepare(
-      `SELECT id, full_name, phone, email, role, is_active, created_at
-       FROM users WHERE id = ?`
-    )
-    .get(req.user!.userId) as
-    | {
-        id: number;
-        full_name: string;
-        phone: string;
-        email: string | null;
-        role: 'donor' | 'patient' | 'admin';
-        is_active: number;
-        created_at: string;
-      }
-    | undefined;
+router.get('/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
+  const user = await db.get<{
+    id: number;
+    full_name: string;
+    phone: string;
+    email: string | null;
+    role: 'donor' | 'patient' | 'admin';
+    account_mode: string;
+    is_active: number;
+    created_at: string;
+  }>(
+    `SELECT id, full_name, phone, email, role, account_mode, is_active, created_at
+     FROM users WHERE id = ?`,
+    [req.user!.userId]
+  );
 
   if (!user || !user.is_active) {
     res.status(401).json({ error: 'Account unavailable' });
@@ -301,7 +322,7 @@ router.get('/me', requireAuth, (req: AuthenticatedRequest, res) => {
 
   const donor =
     user.role === 'donor'
-      ? db.prepare('SELECT * FROM donors WHERE user_id = ?').get(user.id)
+      ? await db.get('SELECT * FROM donors WHERE user_id = ?', [user.id])
       : null;
 
   res.json({ user, donor });

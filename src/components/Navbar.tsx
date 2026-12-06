@@ -5,7 +5,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 
 export function Navbar() {
-  const { t, toggleLang } = useLanguage();
+  const { t, lang, toggleLang } = useLanguage();
   const { user, logout } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const navigate = useNavigate();
@@ -97,6 +97,12 @@ export function Navbar() {
           {user?.role === 'donor' && (
             <NavLink to="/dashboard" onClick={closeMenu}>
               {t('navDashboard')}
+            </NavLink>
+          )}
+
+          {user && user.role !== 'admin' && (
+            <NavLink to="/my-requests" onClick={closeMenu}>
+              {lang === 'bn' ? 'আমার অনুরোধ' : 'My Requests'}
             </NavLink>
           )}
 

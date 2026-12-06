@@ -15,11 +15,8 @@ import {
 
 const router = Router();
 
-/**
- * Create a Patient / Guardian blood request (also creates a patients record).
- */
-router.post('/', authenticateOptional, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
+router.post('/', authenticateOptional, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
   const body = req.body ?? {};
 
   const guardianName = sanitizeText(body.full_name || body.guardian_name, 120);
@@ -71,7 +68,7 @@ router.post('/', authenticateOptional, (req: AuthenticatedRequest, res) => {
     hospitalLng === null ||
     !isValidCoordinates(hospitalLat, hospitalLng)
   ) {
-    res.status(400).json({ error: 'Please select hospital location on Google Maps' });
+    res.status(400).json({ error: 'Please select hospital location on the map' });
     return;
   }
   if (!requiredDate || !requiredTime) {
@@ -80,87 +77,81 @@ router.post('/', authenticateOptional, (req: AuthenticatedRequest, res) => {
   }
 
   try {
-    db.exec('BEGIN');
-    const patientResult = db
-      .prepare(
+    const created = await db.transaction(async (tx) => {
+      const patientResult = await tx.run(
         `INSERT INTO patients (
           user_id, guardian_name, phone, whatsapp, patient_name,
           required_blood_group, division, district, upazila, disease_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        req.user?.userId ?? null,
-        guardianName,
-        phone,
-        whatsapp,
-        patientName,
-        bloodGroup,
-        division,
-        district,
-        upazila,
-        diseaseName
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.user?.userId ?? null,
+          guardianName,
+          phone,
+          whatsapp,
+          patientName,
+          bloodGroup,
+          division,
+          district,
+          upazila,
+          diseaseName,
+        ]
       );
 
-    const patientId = Number(patientResult.lastInsertRowid);
+      const patientId = patientResult.lastInsertRowid;
 
-    const requestResult = db
-      .prepare(
+      const requestResult = await tx.run(
         `INSERT INTO blood_requests (
           patient_id, user_id, is_emergency, guardian_name, patient_name,
           contact_number, whatsapp_number, blood_group, units_required,
           hospital_name, division, district, upazila, area, hospital_address,
           hospital_lat, hospital_lng, required_date, required_time,
           disease_name, additional_info, status
-        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-      )
-      .run(
-        patientId,
-        req.user?.userId ?? null,
-        guardianName,
-        patientName,
-        phone,
-        whatsapp,
-        bloodGroup,
-        units,
-        hospitalName,
-        division,
-        district,
-        upazila,
-        area,
-        hospitalAddress,
-        hospitalLat,
-        hospitalLng,
-        requiredDate,
-        requiredTime,
-        diseaseName,
-        additionalInfo
+        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+        [
+          patientId,
+          req.user?.userId ?? null,
+          guardianName,
+          patientName,
+          phone,
+          whatsapp,
+          bloodGroup,
+          units,
+          hospitalName,
+          division,
+          district,
+          upazila,
+          area,
+          hospitalAddress,
+          hospitalLat,
+          hospitalLng,
+          requiredDate,
+          requiredTime,
+          diseaseName,
+          additionalInfo,
+        ]
       );
 
-    db.exec('COMMIT');
-
-    const created = db
-      .prepare(
+      const row = await tx.get(
         `SELECT id, is_emergency, blood_group, units_required, hospital_name,
                 division, district, upazila, area, hospital_address,
                 hospital_lat, hospital_lng, required_date, required_time,
                 contact_number, whatsapp_number, additional_info, status, created_at
-         FROM blood_requests WHERE id = ?`
-      )
-      .get(Number(requestResult.lastInsertRowid));
+         FROM blood_requests WHERE id = ?`,
+        [requestResult.lastInsertRowid]
+      );
 
-    res.status(201).json({ request: created, patient_id: patientId });
+      return { request: row, patient_id: patientId };
+    });
+
+    res.status(201).json(created);
   } catch (err) {
-    db.exec('ROLLBACK');
     console.error('Create blood request error:', err);
     res.status(500).json({ error: 'Failed to submit blood request' });
   }
 });
 
-/**
- * Submit a quick Emergency Blood Request.
- */
-router.post('/emergency', authenticateOptional, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
+router.post('/emergency', authenticateOptional, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
   const body = req.body ?? {};
 
   const patientName = sanitizeText(body.patient_name, 120);
@@ -215,16 +206,14 @@ router.post('/emergency', authenticateOptional, (req: AuthenticatedRequest, res)
     return;
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO blood_requests (
-        user_id, is_emergency, patient_name, contact_number, whatsapp_number,
-        blood_group, units_required, hospital_name, division, district, upazila,
-        area, hospital_address, hospital_lat, hospital_lng,
-        required_date, required_time, additional_info, status
-      ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-    )
-    .run(
+  const result = await db.run(
+    `INSERT INTO blood_requests (
+      user_id, is_emergency, patient_name, contact_number, whatsapp_number,
+      blood_group, units_required, hospital_name, division, district, upazila,
+      area, hospital_address, hospital_lat, hospital_lng,
+      required_date, required_time, additional_info, status
+    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+    [
       req.user?.userId ?? null,
       patientName,
       contactNumber,
@@ -241,28 +230,24 @@ router.post('/emergency', authenticateOptional, (req: AuthenticatedRequest, res)
       hospitalLng,
       requiredDate,
       requiredTime,
-      additionalInfo
-    );
+      additionalInfo,
+    ]
+  );
 
-  const created = db
-    .prepare(
-      `SELECT id, is_emergency, blood_group, units_required, hospital_name,
-              division, district, upazila, area, hospital_address,
-              hospital_lat, hospital_lng, required_date, required_time,
-              contact_number, whatsapp_number, additional_info, status, created_at
-       FROM blood_requests WHERE id = ?`
-    )
-    .get(Number(result.lastInsertRowid));
+  const created = await db.get(
+    `SELECT id, is_emergency, blood_group, units_required, hospital_name,
+            division, district, upazila, area, hospital_address,
+            hospital_lat, hospital_lng, required_date, required_time,
+            contact_number, whatsapp_number, additional_info, status, created_at
+     FROM blood_requests WHERE id = ?`,
+    [result.lastInsertRowid]
+  );
 
   res.status(201).json({ request: created });
 });
 
-/**
- * Public list of active requests.
- * Private patient details (patient_name, disease_name, guardian_name) are withheld from public exposure.
- */
-router.get('/', (req, res) => {
-  const db = getDb();
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const { blood_group, emergency_only } = req.query;
 
   const conditions: string[] = ["status = 'active'"];
@@ -281,76 +266,75 @@ router.get('/', (req, res) => {
     conditions.push('is_emergency = 1');
   }
 
-  const rows = db
-    .prepare(
-      `SELECT
-         id,
-         is_emergency,
-         blood_group,
-         units_required,
-         hospital_name,
-         division,
-         district,
-         upazila,
-         area,
-         hospital_lat,
-         hospital_lng,
-         required_date,
-         required_time,
-         contact_number,
-         additional_info,
-         status,
-         created_at
-       FROM blood_requests
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY is_emergency DESC, created_at DESC`
-    )
-    .all(...params);
+  const rows = await db.all(
+    `SELECT
+       id,
+       is_emergency,
+       blood_group,
+       units_required,
+       hospital_name,
+       division,
+       district,
+       upazila,
+       area,
+       hospital_lat,
+       hospital_lng,
+       required_date,
+       required_time,
+       contact_number,
+       additional_info,
+       status,
+       created_at
+     FROM blood_requests
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY is_emergency DESC, created_at DESC`,
+    params
+  );
 
   res.json({ requests: rows });
 });
 
-/**
- * Authenticated user's own submitted blood requests, including accepted donor responses.
- * Exact donor meeting coordinates are only shared if the donor explicitly permitted it.
- */
-router.get('/mine', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const requests = db
-    .prepare(
-      `SELECT * FROM blood_requests WHERE user_id = ? ORDER BY created_at DESC`
-    )
-    .all(req.user!.userId) as Array<Record<string, unknown>>;
-
-  const responsesStmt = db.prepare(
-    `SELECT
-       dr.id,
-       dr.status,
-       dr.share_exact_location,
-       dr.meeting_note,
-       dr.created_at,
-       d.full_name AS donor_name,
-       d.blood_group AS donor_blood_group,
-       d.phone AS donor_phone,
-       d.whatsapp AS donor_whatsapp,
-       d.area AS donor_area,
-       CASE WHEN dr.share_exact_location = 1 THEN d.latitude ELSE NULL END AS exact_lat,
-       CASE WHEN dr.share_exact_location = 1 THEN d.longitude ELSE NULL END AS exact_lng
-     FROM donor_responses dr
-     JOIN donors d ON d.id = dr.donor_id
-     WHERE dr.request_id = ? AND dr.status = 'accepted'`
+router.get('/mine', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
+  const requests = await db.all<Record<string, unknown>>(
+    `SELECT * FROM blood_requests WHERE user_id = ? ORDER BY created_at DESC`,
+    [req.user!.userId]
   );
 
-  const enriched = requests.map((r) => ({
-    ...r,
-    accepted_donors: responsesStmt.all(Number(r.id)),
-  }));
+  const enriched = await Promise.all(
+    requests.map(async (r) => {
+      const acceptedDonors = await db.all(
+        `SELECT
+           dr.id,
+           dr.status,
+           dr.share_exact_location,
+           dr.meeting_note,
+           dr.created_at,
+           d.full_name AS donor_name,
+           d.blood_group AS donor_blood_group,
+           d.phone AS donor_phone,
+           d.whatsapp AS donor_whatsapp,
+           d.upazila AS donor_upazila,
+           d.district AS donor_district,
+           CASE WHEN dr.share_exact_location = 1 THEN d.latitude ELSE NULL END AS exact_lat,
+           CASE WHEN dr.share_exact_location = 1 THEN d.longitude ELSE NULL END AS exact_lng
+         FROM donor_responses dr
+         JOIN donors d ON d.id = dr.donor_id
+         WHERE dr.request_id = ? AND dr.status = 'accepted'`,
+        [Number(r.id)]
+      );
+      return {
+        ...r,
+        accepted_donors: acceptedDonors,
+      };
+    })
+  );
 
   res.json({ requests: enriched });
 });
 
-router.patch('/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = getDb();
+router.patch('/:id/status', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
   const status = req.body?.status;
 
@@ -359,9 +343,10 @@ router.patch('/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const existing = db
-    .prepare('SELECT id, user_id FROM blood_requests WHERE id = ?')
-    .get(id) as { id: number; user_id: number | null } | undefined;
+  const existing = await db.get<{ id: number; user_id: number | null }>(
+    'SELECT id, user_id FROM blood_requests WHERE id = ?',
+    [id]
+  );
 
   if (!existing) {
     res.status(404).json({ error: 'Request not found' });
@@ -373,9 +358,10 @@ router.patch('/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  db.prepare(
-    `UPDATE blood_requests SET status = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(status, id);
+  await db.run(
+    `UPDATE blood_requests SET status = ?, updated_at = datetime('now') WHERE id = ?`,
+    [status, id]
+  );
 
   res.json({ success: true, status });
 });

@@ -36,7 +36,7 @@ export function LoginPage() {
       } else if (data.user.role === 'donor') {
         navigate('/dashboard');
       } else {
-        navigate('/');
+        navigate('/my-requests');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');

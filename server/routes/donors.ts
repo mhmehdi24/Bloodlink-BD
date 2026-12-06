@@ -93,7 +93,6 @@ function toPublicDonor(row: DonorRow, hospitalLat?: number, hospitalLng?: number
     Number.isFinite(hospitalLat) &&
     Number.isFinite(hospitalLng)
   ) {
-    // Distance computed to approximate point & rounded to 0.1 km to preserve residential privacy
     approxDistanceKm = Number(
       haversineDistanceKm(hospitalLat, hospitalLng, approxLat, approxLng).toFixed(1)
     );
@@ -125,13 +124,8 @@ function toPublicDonor(row: DonorRow, hospitalLat?: number, hospitalLng?: number
   };
 }
 
-/**
- * Public donor search & nearby map query.
- * Only returns donors with public_consent = 1, availability = 'available', and active user account.
- * Never returns exact residential coordinates or private address.
- */
-router.get('/', (req, res) => {
-  const db = getDb();
+router.get('/', async (req, res) => {
+  const db = await getDb();
   const {
     blood_group,
     division,
@@ -184,7 +178,7 @@ router.get('/', (req, res) => {
     ORDER BY d.is_verified DESC, d.updated_at DESC
   `;
 
-  const rows = db.prepare(sql).all(...params) as unknown as DonorRow[];
+  const rows = await db.all<DonorRow>(sql, params);
 
   const hLat =
     hospital_lat !== undefined && hospital_lat !== '' ? Number(hospital_lat) : undefined;
@@ -225,11 +219,11 @@ router.get('/', (req, res) => {
   });
 });
 
-router.get('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const donor = db
-    .prepare('SELECT * FROM donors WHERE user_id = ?')
-    .get(req.user!.userId);
+router.get('/me', requireAuth, requireRole('donor'), async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
+  const donor = await db.get<DonorRow>('SELECT * FROM donors WHERE user_id = ?', [
+    req.user!.userId,
+  ]);
 
   if (!donor) {
     res.status(404).json({ error: 'Donor profile not found' });
@@ -238,11 +232,11 @@ router.get('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest,
   res.json({ donor });
 });
 
-router.put('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT * FROM donors WHERE user_id = ?')
-    .get(req.user!.userId) as DonorRow | undefined;
+router.put('/me', requireAuth, requireRole('donor'), async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
+  const existing = await db.get<DonorRow>('SELECT * FROM donors WHERE user_id = ?', [
+    req.user!.userId,
+  ]);
 
   if (!existing) {
     res.status(404).json({ error: 'Donor profile not found' });
@@ -270,7 +264,8 @@ router.put('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest,
     body.district !== undefined ? sanitizeText(body.district, 60) : existing.district;
   const upazila =
     body.upazila !== undefined ? sanitizeText(body.upazila, 80) : existing.upazila;
-  const area = body.area !== undefined ? sanitizeText(body.area, 120) : existing.area;
+  const area =
+    body.area !== undefined ? sanitizeText(body.area, 120) || upazila : existing.area;
   const fullAddressPrivate =
     body.full_address_private !== undefined
       ? sanitizeText(body.full_address_private, 300)
@@ -316,11 +311,11 @@ router.put('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest,
     return;
   }
   if (!isValidCoordinates(latitude, longitude)) {
-    res.status(400).json({ error: 'Valid Google Maps coordinates are required' });
+    res.status(400).json({ error: 'Valid map coordinates are required' });
     return;
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE donors SET
       full_name = ?,
       blood_group = ?,
@@ -339,51 +334,56 @@ router.put('/me', requireAuth, requireRole('donor'), (req: AuthenticatedRequest,
       availability = ?,
       public_consent = ?,
       updated_at = datetime('now')
-     WHERE user_id = ?`
-  ).run(
-    fullName,
-    bloodGroup,
-    phone,
-    whatsapp,
-    facebookUrl,
-    division,
-    district,
-    upazila,
-    area,
-    fullAddressPrivate,
-    latitude,
-    longitude,
-    lastDonationDate,
-    donationType,
-    availability,
-    publicConsent,
-    req.user!.userId
+     WHERE user_id = ?`,
+    [
+      fullName,
+      bloodGroup,
+      phone,
+      whatsapp,
+      facebookUrl,
+      division,
+      district,
+      upazila,
+      area,
+      fullAddressPrivate,
+      latitude,
+      longitude,
+      lastDonationDate,
+      donationType,
+      availability,
+      publicConsent,
+      req.user!.userId,
+    ]
   );
 
-  db.prepare(
-    `UPDATE users SET full_name = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(fullName, req.user!.userId);
+  await db.run(
+    `UPDATE users SET full_name = ?, updated_at = datetime('now') WHERE id = ?`,
+    [fullName, req.user!.userId]
+  );
 
-  const updated = db
-    .prepare('SELECT * FROM donors WHERE user_id = ?')
-    .get(req.user!.userId);
+  const updated = await db.get<DonorRow>('SELECT * FROM donors WHERE user_id = ?', [
+    req.user!.userId,
+  ]);
 
   res.json({ donor: updated });
 });
 
-router.get('/me/requests', requireAuth, requireRole('donor'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const donor = db
-    .prepare('SELECT * FROM donors WHERE user_id = ?')
-    .get(req.user!.userId) as DonorRow | undefined;
+router.get(
+  '/me/requests',
+  requireAuth,
+  requireRole('donor'),
+  async (req: AuthenticatedRequest, res) => {
+    const db = await getDb();
+    const donor = await db.get<DonorRow>('SELECT * FROM donors WHERE user_id = ?', [
+      req.user!.userId,
+    ]);
 
-  if (!donor) {
-    res.status(404).json({ error: 'Donor profile not found' });
-    return;
-  }
+    if (!donor) {
+      res.status(404).json({ error: 'Donor profile not found' });
+      return;
+    }
 
-  const requests = db
-    .prepare(
+    const requests = await db.all<Record<string, unknown>>(
       `SELECT
          r.id,
          r.is_emergency,
@@ -411,43 +411,44 @@ router.get('/me/requests', requireAuth, requireRole('donor'), (req: Authenticate
        LEFT JOIN donor_responses dr
          ON dr.request_id = r.id AND dr.donor_id = ?
        WHERE r.status = 'active'
-       ORDER BY (r.blood_group = ?) DESC, r.is_emergency DESC, r.created_at DESC`
-    )
-    .all(donor.id, donor.blood_group) as Array<Record<string, unknown>>;
+       ORDER BY (r.blood_group = ?) DESC, r.is_emergency DESC, r.created_at DESC`,
+      [donor.id, donor.blood_group]
+    );
 
-  const enriched = requests.map((item) => {
-    let approxDistanceKm: number | null = null;
-    if (
-      typeof item.hospital_lat === 'number' &&
-      typeof item.hospital_lng === 'number'
-    ) {
-      approxDistanceKm = Number(
-        haversineDistanceKm(
-          donor.latitude,
-          donor.longitude,
-          item.hospital_lat,
-          item.hospital_lng
-        ).toFixed(1)
-      );
-    }
-    return {
-      ...item,
-      approx_distance_km: approxDistanceKm,
-    };
-  });
+    const enriched = requests.map((item) => {
+      let approxDistanceKm: number | null = null;
+      if (
+        typeof item.hospital_lat === 'number' &&
+        typeof item.hospital_lng === 'number'
+      ) {
+        approxDistanceKm = Number(
+          haversineDistanceKm(
+            donor.latitude,
+            donor.longitude,
+            item.hospital_lat,
+            item.hospital_lng
+          ).toFixed(1)
+        );
+      }
+      return {
+        ...item,
+        approx_distance_km: approxDistanceKm,
+      };
+    });
 
-  res.json({ requests: enriched });
-});
+    res.json({ requests: enriched });
+  }
+);
 
 router.post(
   '/me/requests/:requestId/respond',
   requireAuth,
   requireRole('donor'),
-  (req: AuthenticatedRequest, res) => {
-    const db = getDb();
-    const donor = db
-      .prepare('SELECT * FROM donors WHERE user_id = ?')
-      .get(req.user!.userId) as DonorRow | undefined;
+  async (req: AuthenticatedRequest, res) => {
+    const db = await getDb();
+    const donor = await db.get<DonorRow>('SELECT * FROM donors WHERE user_id = ?', [
+      req.user!.userId,
+    ]);
 
     if (!donor) {
       res.status(404).json({ error: 'Donor profile not found' });
@@ -455,9 +456,10 @@ router.post(
     }
 
     const requestId = Number(req.params.requestId);
-    const bloodRequest = db
-      .prepare("SELECT id FROM blood_requests WHERE id = ? AND status = 'active'")
-      .get(requestId);
+    const bloodRequest = await db.get(
+      "SELECT id FROM blood_requests WHERE id = ? AND status = 'active'",
+      [requestId]
+    );
     if (!bloodRequest) {
       res.status(404).json({ error: 'Active blood request not found' });
       return;
@@ -473,86 +475,97 @@ router.post(
       status === 'accepted' && req.body?.share_exact_location ? 1 : 0;
     const meetingNote = sanitizeText(req.body?.meeting_note, 250) || null;
 
-    db.prepare(
+    await db.run(
       `INSERT INTO donor_responses (request_id, donor_id, status, share_exact_location, meeting_note)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(request_id, donor_id) DO UPDATE SET
          status = excluded.status,
          share_exact_location = excluded.share_exact_location,
          meeting_note = excluded.meeting_note,
-         updated_at = datetime('now')`
-    ).run(requestId, donor.id, status, shareExactLocation, meetingNote);
+         updated_at = datetime('now')`,
+      [requestId, donor.id, status, shareExactLocation, meetingNote]
+    );
 
-    const saved = db
-      .prepare(
-        'SELECT * FROM donor_responses WHERE request_id = ? AND donor_id = ?'
-      )
-      .get(requestId, donor.id);
+    const saved = await db.get(
+      'SELECT * FROM donor_responses WHERE request_id = ? AND donor_id = ?',
+      [requestId, donor.id]
+    );
 
     res.json({ response: saved });
   }
 );
 
-router.get('/me/history', requireAuth, requireRole('donor'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const donor = db
-    .prepare('SELECT id FROM donors WHERE user_id = ?')
-    .get(req.user!.userId) as { id: number } | undefined;
+router.get(
+  '/me/history',
+  requireAuth,
+  requireRole('donor'),
+  async (req: AuthenticatedRequest, res) => {
+    const db = await getDb();
+    const donor = await db.get<{ id: number }>(
+      'SELECT id FROM donors WHERE user_id = ?',
+      [req.user!.userId]
+    );
 
-  if (!donor) {
-    res.status(404).json({ error: 'Donor profile not found' });
-    return;
+    if (!donor) {
+      res.status(404).json({ error: 'Donor profile not found' });
+      return;
+    }
+
+    const history = await db.all(
+      `SELECT * FROM donation_history WHERE donor_id = ? ORDER BY donation_date DESC, id DESC`,
+      [donor.id]
+    );
+
+    res.json({ history });
   }
+);
 
-  const history = db
-    .prepare(
-      `SELECT * FROM donation_history WHERE donor_id = ? ORDER BY donation_date DESC, id DESC`
-    )
-    .all(donor.id);
+router.post(
+  '/me/history',
+  requireAuth,
+  requireRole('donor'),
+  async (req: AuthenticatedRequest, res) => {
+    const db = await getDb();
+    const donor = await db.get<{ id: number; last_donation_date: string | null }>(
+      'SELECT id, last_donation_date FROM donors WHERE user_id = ?',
+      [req.user!.userId]
+    );
 
-  res.json({ history });
-});
+    if (!donor) {
+      res.status(404).json({ error: 'Donor profile not found' });
+      return;
+    }
 
-router.post('/me/history', requireAuth, requireRole('donor'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const donor = db
-    .prepare('SELECT id, last_donation_date FROM donors WHERE user_id = ?')
-    .get(req.user!.userId) as { id: number; last_donation_date: string | null } | undefined;
+    const donationDate = sanitizeText(req.body?.donation_date, 20);
+    const hospitalName = sanitizeText(req.body?.hospital_name, 160);
+    const units = Math.max(1, Math.min(5, Number(req.body?.units) || 1));
+    const notes = sanitizeText(req.body?.notes, 250) || null;
+    const requestId = req.body?.request_id ? Number(req.body.request_id) : null;
 
-  if (!donor) {
-    res.status(404).json({ error: 'Donor profile not found' });
-    return;
-  }
+    if (!donationDate) {
+      res.status(400).json({ error: 'Donation date is required' });
+      return;
+    }
 
-  const donationDate = sanitizeText(req.body?.donation_date, 20);
-  const hospitalName = sanitizeText(req.body?.hospital_name, 160);
-  const units = Math.max(1, Math.min(5, Number(req.body?.units) || 1));
-  const notes = sanitizeText(req.body?.notes, 250) || null;
-  const requestId = req.body?.request_id ? Number(req.body.request_id) : null;
-
-  if (!donationDate) {
-    res.status(400).json({ error: 'Donation date is required' });
-    return;
-  }
-
-  const result = db
-    .prepare(
+    const result = await db.run(
       `INSERT INTO donation_history (donor_id, request_id, donation_date, hospital_name, units, notes)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(donor.id, requestId, donationDate, hospitalName || null, units, notes);
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [donor.id, requestId, donationDate, hospitalName || null, units, notes]
+    );
 
-  if (!donor.last_donation_date || donationDate > donor.last_donation_date) {
-    db.prepare(
-      `UPDATE donors SET last_donation_date = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(donationDate, donor.id);
+    if (!donor.last_donation_date || donationDate > donor.last_donation_date) {
+      await db.run(
+        `UPDATE donors SET last_donation_date = ?, updated_at = datetime('now') WHERE id = ?`,
+        [donationDate, donor.id]
+      );
+    }
+
+    const entry = await db.get('SELECT * FROM donation_history WHERE id = ?', [
+      result.lastInsertRowid,
+    ]);
+
+    res.status(201).json({ entry });
   }
-
-  const entry = db
-    .prepare('SELECT * FROM donation_history WHERE id = ?')
-    .get(Number(result.lastInsertRowid));
-
-  res.status(201).json({ entry });
-});
+);
 
 export default router;

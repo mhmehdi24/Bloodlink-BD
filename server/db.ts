@@ -1,45 +1,157 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient, type Client, type InArgs, type Row } from '@libsql/client';
 import bcrypt from 'bcryptjs';
 
-let dbInstance: DatabaseSync | null = null;
+let clientInstance: Client | null = null;
+let initPromise: Promise<void> | null = null;
+let seededAdmin = false;
 
-export function getDb(customPath?: string): DatabaseSync {
-  if (dbInstance && !customPath) {
-    return dbInstance;
+export interface DbWrapper {
+  raw: Client;
+  get<T = Record<string, unknown>>(sql: string, args?: InArgs): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, args?: InArgs): Promise<T[]>;
+  run(
+    sql: string,
+    args?: InArgs
+  ): Promise<{ lastInsertRowid: number; rowsAffected: number }>;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T>;
+}
+
+export interface DbTx {
+  get<T = Record<string, unknown>>(sql: string, args?: InArgs): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, args?: InArgs): Promise<T[]>;
+  run(
+    sql: string,
+    args?: InArgs
+  ): Promise<{ lastInsertRowid: number; rowsAffected: number }>;
+}
+
+function rowToPlain<T>(row: Row): T {
+  const obj: Record<string, unknown> = {};
+  for (const key of Object.keys(row)) {
+    const val = (row as Record<string, unknown>)[key];
+    obj[key] = typeof val === 'bigint' ? Number(val) : val;
+  }
+  return obj as T;
+}
+
+function resolveClientConfig(): { url: string; authToken?: string } {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+  if (tursoUrl) {
+    return { url: tursoUrl, authToken: tursoToken };
   }
 
-  const dbPath =
-    customPath ||
-    process.env.DB_PATH ||
-    path.resolve(process.cwd(), 'data', 'bloodlink.db');
+  const customDbPath = process.env.DB_PATH?.trim();
+  if (customDbPath === ':memory:') {
+    return { url: ':memory:' };
+  }
 
-  if (dbPath !== ':memory:') {
-    const dir = path.dirname(dbPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+  // On Vercel serverless without TURSO_DATABASE_URL, /tmp is the only writable path
+  const defaultPath = process.env.VERCEL
+    ? '/tmp/bloodlink.db'
+    : path.resolve(process.cwd(), 'data', 'bloodlink.db');
+  const dbPath = customDbPath || defaultPath;
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  return { url: `file:${dbPath}` };
+}
+
+function wrapClient(client: Client): DbWrapper {
+  return {
+    raw: client,
+    async get<T = Record<string, unknown>>(sql: string, args: InArgs = []) {
+      const res = await client.execute({ sql, args });
+      if (!res.rows.length) return undefined;
+      return rowToPlain<T>(res.rows[0]);
+    },
+    async all<T = Record<string, unknown>>(sql: string, args: InArgs = []) {
+      const res = await client.execute({ sql, args });
+      return res.rows.map((r) => rowToPlain<T>(r));
+    },
+    async run(sql: string, args: InArgs = []) {
+      const res = await client.execute({ sql, args });
+      return {
+        lastInsertRowid:
+          res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : 0,
+        rowsAffected: res.rowsAffected ?? 0,
+      };
+    },
+    async exec(sql: string) {
+      await client.executeMultiple(sql);
+    },
+    async transaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> {
+      const tx = await client.transaction('write');
+      try {
+        const txWrapper: DbTx = {
+          async get<R = Record<string, unknown>>(sql: string, args: InArgs = []) {
+            const res = await tx.execute({ sql, args });
+            if (!res.rows.length) return undefined;
+            return rowToPlain<R>(res.rows[0]);
+          },
+          async all<R = Record<string, unknown>>(sql: string, args: InArgs = []) {
+            const res = await tx.execute({ sql, args });
+            return res.rows.map((r) => rowToPlain<R>(r));
+          },
+          async run(sql: string, args: InArgs = []) {
+            const res = await tx.execute({ sql, args });
+            return {
+              lastInsertRowid:
+                res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : 0,
+              rowsAffected: res.rowsAffected ?? 0,
+            };
+          },
+        };
+        const result = await fn(txWrapper);
+        await tx.commit();
+        return result;
+      } catch (err) {
+        await tx.rollback();
+        throw err;
+      }
+    },
+  };
+}
+
+export async function getDb(): Promise<DbWrapper> {
+  if (!clientInstance) {
+    const cfg = resolveClientConfig();
+    if (process.env.VERCEL && !process.env.TURSO_DATABASE_URL) {
+      console.warn(
+        '[BloodLink] Running on Vercel without TURSO_DATABASE_URL; falling back to ephemeral /tmp/bloodlink.db.'
+      );
     }
+    clientInstance = createClient(cfg);
   }
 
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  const db = wrapClient(clientInstance);
 
-  initSchema(db);
-  seedAdminUser(db);
-  if (process.env.SKIP_DEMO_SEED !== '1') {
-    seedSampleTestData(db);
+  if (!initPromise) {
+    initPromise = (async () => {
+      await initSchema(db);
+      if (!seededAdmin) {
+        await seedAdminUser(db);
+        seededAdmin = true;
+      }
+      if (process.env.SKIP_DEMO_SEED !== '1') {
+        await seedSampleTestData(db);
+      }
+    })();
   }
 
-  if (!customPath) {
-    dbInstance = db;
-  }
+  await initPromise;
   return db;
 }
 
-export function initSchema(db: DatabaseSync): void {
-  db.exec(`
+export async function initSchema(db: DbWrapper): Promise<void> {
+  await db.exec(`
+    PRAGMA foreign_keys = ON;
+
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       full_name TEXT NOT NULL,
@@ -47,6 +159,7 @@ export function initSchema(db: DatabaseSync): void {
       email TEXT UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('donor', 'patient', 'admin')) DEFAULT 'donor',
+      account_mode TEXT NOT NULL DEFAULT 'donor_finder',
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -147,28 +260,39 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_requests_status
       ON blood_requests(status, blood_group, is_emergency);
   `);
-}
 
-function seedAdminUser(db: DatabaseSync): void {
-  const adminPhone = process.env.ADMIN_PHONE || '01700000000';
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@BloodLink2026';
-
-  const existing = db
-    .prepare('SELECT id FROM users WHERE role = ? LIMIT 1')
-    .get('admin') as { id: number } | undefined;
-
-  if (!existing) {
-    const hash = bcrypt.hashSync(adminPassword, 10);
-    db.prepare(
-      `INSERT INTO users (full_name, phone, email, password_hash, role, is_active)
-       VALUES (?, ?, ?, ?, 'admin', 1)`
-    ).run('BloodLink Admin', adminPhone, 'admin@bloodlink.bd', hash);
+  // Safe migration for existing local databases created before account_mode existed
+  try {
+    await db.exec(
+      "ALTER TABLE users ADD COLUMN account_mode TEXT NOT NULL DEFAULT 'donor_finder';"
+    );
+  } catch {
+    // Column already exists
   }
 }
 
-export function seedSampleTestData(db: DatabaseSync): void {
-  const countRow = db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number };
-  if (countRow.c > 0) return;
+async function seedAdminUser(db: DbWrapper): Promise<void> {
+  const adminPhone = process.env.ADMIN_PHONE || '01700000000';
+  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@BloodLink2026';
+
+  const existing = await db.get<{ id: number }>(
+    'SELECT id FROM users WHERE role = ? LIMIT 1',
+    ['admin']
+  );
+
+  if (!existing) {
+    const hash = bcrypt.hashSync(adminPassword, 10);
+    await db.run(
+      `INSERT INTO users (full_name, phone, email, password_hash, role, account_mode, is_active)
+       VALUES (?, ?, ?, ?, 'admin', 'admin', 1)`,
+      ['BloodLink Admin', adminPhone, 'admin@bloodlink.bd', hash]
+    );
+  }
+}
+
+export async function seedSampleTestData(db: DbWrapper): Promise<void> {
+  const countRow = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors');
+  if ((countRow?.c ?? 0) > 0) return;
 
   const sampleDonors = [
     {
@@ -356,57 +480,60 @@ export function seedSampleTestData(db: DatabaseSync): void {
   ];
 
   const defaultPassHash = bcrypt.hashSync('Test@1234', 10);
-  const insertUser = db.prepare(
-    `INSERT INTO users (full_name, phone, email, password_hash, role, is_active)
-     VALUES (?, ?, NULL, ?, 'donor', 1)`
-  );
-  const insertDonor = db.prepare(
-    `INSERT INTO donors (
-      user_id, full_name, blood_group, phone, whatsapp, facebook_url,
-      division, district, upazila, area, full_address_private,
-      latitude, longitude, last_donation_date, donation_type,
-      availability, public_consent, is_verified
-    ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', 1, ?)`
-  );
 
-  db.exec('BEGIN');
-  try {
+  await db.transaction(async (tx) => {
     for (const d of sampleDonors) {
-      const userRes = insertUser.run(d.name, d.phone, defaultPassHash);
-      insertDonor.run(
-        Number(userRes.lastInsertRowid),
-        d.name,
-        d.blood,
-        d.phone,
-        d.phone,
-        d.div,
-        d.dist,
-        d.upa,
-        d.upa,
-        `Sample Test Address, ${d.upa}, ${d.dist}`,
-        d.lat,
-        d.lng,
-        d.lastDate,
-        d.type,
-        d.verified
+      const existingUser = await tx.get<{ id: number }>(
+        'SELECT id FROM users WHERE phone = ?',
+        [d.phone]
+      );
+      if (existingUser) continue;
+
+      const userRes = await tx.run(
+        `INSERT INTO users (full_name, phone, email, password_hash, role, account_mode, is_active)
+         VALUES (?, ?, NULL, ?, 'donor', 'donor_finder', 1)`,
+        [d.name, d.phone, defaultPassHash]
+      );
+      await tx.run(
+        `INSERT INTO donors (
+          user_id, full_name, blood_group, phone, whatsapp, facebook_url,
+          division, district, upazila, area, full_address_private,
+          latitude, longitude, last_donation_date, donation_type,
+          availability, public_consent, is_verified
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', 1, ?)`,
+        [
+          userRes.lastInsertRowid,
+          d.name,
+          d.blood,
+          d.phone,
+          d.phone,
+          d.div,
+          d.dist,
+          d.upa,
+          d.upa,
+          `Sample Test Address, ${d.upa}, ${d.dist}`,
+          d.lat,
+          d.lng,
+          d.lastDate,
+          d.type,
+          d.verified,
+        ]
       );
     }
 
-    const reqCount = (
-      db.prepare('SELECT COUNT(*) as c FROM blood_requests').get() as { c: number }
-    ).c;
+    const reqCount = await tx.get<{ c: number }>(
+      'SELECT COUNT(*) as c FROM blood_requests'
+    );
 
-    if (reqCount === 0) {
-      const insertReq = db.prepare(
-        `INSERT INTO blood_requests (
+    if ((reqCount?.c ?? 0) === 0) {
+      const insertReqSql = `INSERT INTO blood_requests (
           is_emergency, patient_name, contact_number, whatsapp_number,
           blood_group, units_required, hospital_name, division, district,
           upazila, area, hospital_address, hospital_lat, hospital_lng,
           required_date, required_time, additional_info, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-      );
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`;
 
-      insertReq.run(
+      await tx.run(insertReqSql, [
         1,
         'Sample Patient 1',
         '01715000101',
@@ -423,10 +550,10 @@ export function seedSampleTestData(db: DatabaseSync): void {
         90.3976,
         '2026-12-06',
         '14:00',
-        'জরুরি অপারেশনের জন্য প্রয়োজন'
-      );
+        'জরুরি অপারেশনের জন্য প্রয়োজন',
+      ]);
 
-      insertReq.run(
+      await tx.run(insertReqSql, [
         1,
         'Sample Patient 2',
         '01815000102',
@@ -443,23 +570,21 @@ export function seedSampleTestData(db: DatabaseSync): void {
         91.8308,
         '2026-12-06',
         '16:30',
-        'জরুরি থ্যালাসেমিয়া রোগীর জন্য'
-      );
+        'জরুরি থ্যালাসেমিয়া রোগীর জন্য',
+      ]);
     }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    console.error('Failed to seed sample test data:', err);
-  }
+  });
 }
 
 export function resetDbForTests(): void {
-  if (dbInstance) {
+  if (clientInstance) {
     try {
-      dbInstance.close();
+      clientInstance.close();
     } catch {
       // ignore close errors
     }
   }
-  dbInstance = null;
+  clientInstance = null;
+  initPromise = null;
+  seededAdmin = false;
 }

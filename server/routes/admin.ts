@@ -7,92 +7,84 @@ const router = Router();
 
 router.use(requireAuth, requireRole('admin'));
 
-router.get('/overview', (_req, res) => {
-  const db = getDb();
-  const totalDonors = (
-    db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }
-  ).c;
-  const verifiedDonors = (
-    db.prepare('SELECT COUNT(*) as c FROM donors WHERE is_verified = 1').get() as { c: number }
-  ).c;
-  const availableDonors = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM donors WHERE availability = 'available'")
-      .get() as { c: number }
-  ).c;
-  const activeRequests = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM blood_requests WHERE status = 'active'")
-      .get() as { c: number }
-  ).c;
-  const totalUsers = (
-    db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }
-  ).c;
+router.get('/overview', async (_req, res) => {
+  const db = await getDb();
+  const [totalDonors, verifiedDonors, availableDonors, activeRequests, totalUsers] =
+    await Promise.all([
+      db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors'),
+      db.get<{ c: number }>('SELECT COUNT(*) as c FROM donors WHERE is_verified = 1'),
+      db.get<{ c: number }>(
+        "SELECT COUNT(*) as c FROM donors WHERE availability = 'available'"
+      ),
+      db.get<{ c: number }>(
+        "SELECT COUNT(*) as c FROM blood_requests WHERE status = 'active'"
+      ),
+      db.get<{ c: number }>('SELECT COUNT(*) as c FROM users'),
+    ]);
 
   res.json({
     stats: {
-      total_donors: totalDonors,
-      verified_donors: verifiedDonors,
-      available_donors: availableDonors,
-      active_requests: activeRequests,
-      total_users: totalUsers,
+      total_donors: totalDonors?.c ?? 0,
+      verified_donors: verifiedDonors?.c ?? 0,
+      available_donors: availableDonors?.c ?? 0,
+      active_requests: activeRequests?.c ?? 0,
+      total_users: totalUsers?.c ?? 0,
     },
   });
 });
 
-router.get('/donors', (req, res) => {
-  const db = getDb();
+router.get('/donors', async (req, res) => {
+  const db = await getDb();
   const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
   const rows = search
-    ? db
-        .prepare(
-          `SELECT d.*, u.is_active AS user_is_active
-           FROM donors d
-           JOIN users u ON u.id = d.user_id
-           WHERE lower(d.full_name) LIKE lower(?)
-              OR d.phone LIKE ?
-              OR lower(d.district) LIKE lower(?)
-              OR lower(d.blood_group) = lower(?)
-           ORDER BY d.created_at DESC`
-        )
-        .all(`%${search}%`, `%${search}%`, `%${search}%`, search)
-    : db
-        .prepare(
-          `SELECT d.*, u.is_active AS user_is_active
-           FROM donors d
-           JOIN users u ON u.id = d.user_id
-           ORDER BY d.created_at DESC`
-        )
-        .all();
+    ? await db.all(
+        `SELECT d.*, u.is_active AS user_is_active
+         FROM donors d
+         JOIN users u ON u.id = d.user_id
+         WHERE lower(d.full_name) LIKE lower(?)
+            OR d.phone LIKE ?
+            OR lower(d.district) LIKE lower(?)
+            OR lower(d.blood_group) = lower(?)
+         ORDER BY d.created_at DESC`,
+        [`%${search}%`, `%${search}%`, `%${search}%`, search]
+      )
+    : await db.all(
+        `SELECT d.*, u.is_active AS user_is_active
+         FROM donors d
+         JOIN users u ON u.id = d.user_id
+         ORDER BY d.created_at DESC`
+      );
 
   res.json({ donors: rows });
 });
 
-router.patch('/donors/:id/verify', (req, res) => {
-  const db = getDb();
+router.patch('/donors/:id/verify', async (req, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
   const isVerified = req.body?.is_verified ? 1 : 0;
 
-  const existing = db.prepare('SELECT id FROM donors WHERE id = ?').get(id);
+  const existing = await db.get('SELECT id FROM donors WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ error: 'Donor not found' });
     return;
   }
 
-  db.prepare(
-    `UPDATE donors SET is_verified = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(isVerified, id);
+  await db.run(
+    `UPDATE donors SET is_verified = ?, updated_at = datetime('now') WHERE id = ?`,
+    [isVerified, id]
+  );
 
   res.json({ success: true, is_verified: Boolean(isVerified) });
 });
 
-router.put('/donors/:id', (req, res) => {
-  const db = getDb();
+router.put('/donors/:id', async (req, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM donors WHERE id = ?').get(id) as
-    | Record<string, unknown>
-    | undefined;
+  const existing = await db.get<Record<string, unknown>>(
+    'SELECT * FROM donors WHERE id = ?',
+    [id]
+  );
 
   if (!existing) {
     res.status(404).json({ error: 'Donor not found' });
@@ -122,42 +114,42 @@ router.put('/donors/:id', (req, res) => {
     return;
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE donors
      SET full_name = ?, blood_group = ?, availability = ?, donation_type = ?, area = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(fullName, bloodGroup, availability, donationType, area, id);
+     WHERE id = ?`,
+    [fullName, bloodGroup, availability, donationType, area, id]
+  );
 
-  const updated = db.prepare('SELECT * FROM donors WHERE id = ?').get(id);
+  const updated = await db.get('SELECT * FROM donors WHERE id = ?', [id]);
   res.json({ donor: updated });
 });
 
-router.delete('/donors/:id', (req, res) => {
-  const db = getDb();
+router.delete('/donors/:id', async (req, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
-  const donor = db
-    .prepare('SELECT id, user_id FROM donors WHERE id = ?')
-    .get(id) as { id: number; user_id: number } | undefined;
+  const donor = await db.get<{ id: number; user_id: number }>(
+    'SELECT id, user_id FROM donors WHERE id = ?',
+    [id]
+  );
 
   if (!donor) {
     res.status(404).json({ error: 'Donor not found' });
     return;
   }
 
-  db.prepare('DELETE FROM donors WHERE id = ?').run(id);
+  await db.run('DELETE FROM donors WHERE id = ?', [id]);
   res.json({ success: true });
 });
 
-router.get('/requests', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(`SELECT * FROM blood_requests ORDER BY created_at DESC`)
-    .all();
+router.get('/requests', async (_req, res) => {
+  const db = await getDb();
+  const rows = await db.all(`SELECT * FROM blood_requests ORDER BY created_at DESC`);
   res.json({ requests: rows });
 });
 
-router.patch('/requests/:id', (req, res) => {
-  const db = getDb();
+router.patch('/requests/:id', async (req, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
   const status = req.body?.status;
 
@@ -166,48 +158,48 @@ router.patch('/requests/:id', (req, res) => {
     return;
   }
 
-  const existing = db.prepare('SELECT id FROM blood_requests WHERE id = ?').get(id);
+  const existing = await db.get('SELECT id FROM blood_requests WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ error: 'Request not found' });
     return;
   }
 
-  db.prepare(
-    `UPDATE blood_requests SET status = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(status, id);
+  await db.run(
+    `UPDATE blood_requests SET status = ?, updated_at = datetime('now') WHERE id = ?`,
+    [status, id]
+  );
 
   res.json({ success: true, status });
 });
 
-router.delete('/requests/:id', (req, res) => {
-  const db = getDb();
+router.delete('/requests/:id', async (req, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
-  const result = db.prepare('DELETE FROM blood_requests WHERE id = ?').run(id);
-  if (result.changes === 0) {
+  const result = await db.run('DELETE FROM blood_requests WHERE id = ?', [id]);
+  if (result.rowsAffected === 0) {
     res.status(404).json({ error: 'Request not found' });
     return;
   }
   res.json({ success: true });
 });
 
-router.get('/users', (_req, res) => {
-  const db = getDb();
-  const users = db
-    .prepare(
-      `SELECT id, full_name, phone, email, role, is_active, created_at
-       FROM users
-       ORDER BY created_at DESC`
-    )
-    .all();
+router.get('/users', async (_req, res) => {
+  const db = await getDb();
+  const users = await db.all(
+    `SELECT id, full_name, phone, email, role, account_mode, is_active, created_at
+     FROM users
+     ORDER BY created_at DESC`
+  );
   res.json({ users });
 });
 
-router.patch('/users/:id', (req: AuthenticatedRequest, res) => {
-  const db = getDb();
+router.patch('/users/:id', async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
-  const existing = db
-    .prepare('SELECT id, role, is_active FROM users WHERE id = ?')
-    .get(id) as { id: number; role: string; is_active: number } | undefined;
+  const existing = await db.get<{ id: number; role: string; is_active: number }>(
+    'SELECT id, role, is_active FROM users WHERE id = ?',
+    [id]
+  );
 
   if (!existing) {
     res.status(404).json({ error: 'User not found' });
@@ -226,15 +218,16 @@ router.patch('/users/:id', (req: AuthenticatedRequest, res) => {
         : 0
       : existing.is_active;
 
-  db.prepare(
-    `UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(isActive, id);
+  await db.run(
+    `UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?`,
+    [isActive, id]
+  );
 
   res.json({ success: true, is_active: Boolean(isActive) });
 });
 
-router.delete('/users/:id', (req: AuthenticatedRequest, res) => {
-  const db = getDb();
+router.delete('/users/:id', async (req: AuthenticatedRequest, res) => {
+  const db = await getDb();
   const id = Number(req.params.id);
 
   if (id === req.user!.userId) {
@@ -242,16 +235,17 @@ router.delete('/users/:id', (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const target = db
-    .prepare('SELECT id, role FROM users WHERE id = ?')
-    .get(id) as { id: number; role: string } | undefined;
+  const target = await db.get<{ id: number; role: string }>(
+    'SELECT id, role FROM users WHERE id = ?',
+    [id]
+  );
 
   if (!target) {
     res.status(404).json({ error: 'User not found' });
     return;
   }
 
-  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  await db.run('DELETE FROM users WHERE id = ?', [id]);
   res.json({ success: true });
 });
 

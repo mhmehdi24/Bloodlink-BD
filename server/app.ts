@@ -9,7 +9,7 @@ import adminRoutes from './routes/admin.ts';
 import { getDb } from './db.ts';
 
 export function createApp() {
-  getDb();
+  void getDb();
 
   const app = express();
   app.set('trust proxy', 1);

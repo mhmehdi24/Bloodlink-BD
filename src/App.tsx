@@ -11,6 +11,7 @@ import { EmergencyPage } from './pages/EmergencyPage';
 import { LoginPage } from './pages/LoginPage';
 import { DonorDashboardPage } from './pages/DonorDashboardPage';
 import { AdminPanelPage } from './pages/AdminPanelPage';
+import { MyRequestsPage } from './pages/MyRequestsPage';
 
 function Footer() {
   const { lang } = useLanguage();
@@ -43,12 +44,14 @@ export function App() {
             <Routes>
               <Route path="/" element={<HomePage />} />
               <Route path="/find-donors" element={<FindDonorsPage />} />
+              <Route path="/register" element={<DonorRegisterPage />} />
               <Route path="/register-donor" element={<DonorRegisterPage />} />
               <Route path="/nearby-donors" element={<NearbyDonorsPage />} />
               <Route path="/emergency" element={<EmergencyPage />} />
               <Route path="/patient-request" element={<PatientRequestPage />} />
               <Route path="/login" element={<LoginPage />} />
               <Route path="/dashboard" element={<DonorDashboardPage />} />
+              <Route path="/my-requests" element={<MyRequestsPage />} />
               <Route path="/admin" element={<AdminPanelPage />} />
             </Routes>
           </main>
