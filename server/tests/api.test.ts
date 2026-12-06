@@ -1,0 +1,302 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const tmpDbPath = path.join(os.tmpdir(), `bloodlink-test-${Date.now()}.db`);
+process.env.DB_PATH = tmpDbPath;
+process.env.ADMIN_PHONE = '01700000000';
+process.env.ADMIN_PASSWORD = 'Admin@TestPassword1';
+process.env.SKIP_DEMO_SEED = '1';
+
+import { createApp } from '../app.ts';
+import { getDb, resetDbForTests, seedSampleTestData } from '../db.ts';
+import { haversineDistanceKm } from '../utils/geo.ts';
+
+let server: http.Server;
+let baseUrl = '';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function reqJson<T = any>(
+  urlPath: string,
+  options: { method?: string; body?: unknown; token?: string } = {}
+): Promise<{ status: number; data: T }> {
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const data = (await res.json()) as T;
+  return { status: res.status, data };
+}
+
+test.before(async () => {
+  const app = createApp();
+  server = app.listen(0);
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  baseUrl = `http://127.0.0.1:${addr.port}/api`;
+});
+
+test.after(async () => {
+  await new Promise<void>((resolve, reject) =>
+    server.close((err) => (err ? reject(err) : resolve()))
+  );
+  resetDbForTests();
+  for (const suffix of ['', '-wal', '-shm']) {
+    const file = `${tmpDbPath}${suffix}`;
+    if (fs.existsSync(file)) {
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        // ignore if locked by OS handle
+      }
+    }
+  }
+});
+
+test('Schema includes all 6 required tables', () => {
+  const db = getDb();
+  const tables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all() as Array<{ name: string }>;
+  const names = new Set(tables.map((t) => t.name));
+
+  for (const expected of [
+    'users',
+    'donors',
+    'patients',
+    'blood_requests',
+    'donor_responses',
+    'donation_history',
+  ]) {
+    assert(names.has(expected), `Missing table: ${expected}`);
+  }
+});
+
+test('Full donor, patient, maps distance/privacy, dashboard, and admin lifecycle', async () => {
+  // 1. Register two real donors in Dhaka (Dhanmondi and Mirpur)
+  const d1 = await reqJson('/auth/register-donor', {
+    method: 'POST',
+    body: {
+      full_name: 'Karim Ahmed',
+      blood_group: 'O+',
+      phone: '01711111111',
+      whatsapp: '01711111111',
+      facebook_url: 'https://facebook.com/karim',
+      division: 'Dhaka',
+      district: 'Dhaka',
+      upazila: 'Dhanmondi',
+      area: 'Road 27, Dhanmondi',
+      full_address_private: 'House 12, Flat 4B, Dhanmondi',
+      latitude: 23.7461,
+      longitude: 90.3742,
+      last_donation_date: '2026-01-10',
+      donation_type: 'free',
+      availability: 'available',
+      public_consent: true,
+      password: 'password123',
+    },
+  });
+  assert.equal(d1.status, 201);
+  assert.ok(d1.data.token);
+  const donor1Token = d1.data.token as string;
+  const donor1Id = d1.data.donor.id as number;
+
+  const d2 = await reqJson('/auth/register-donor', {
+    method: 'POST',
+    body: {
+      full_name: 'Rahim Mia',
+      blood_group: 'O+',
+      phone: '01822222222',
+      whatsapp: '01822222222',
+      division: 'Dhaka',
+      district: 'Dhaka',
+      upazila: 'Mirpur',
+      area: 'Mirpur 10',
+      full_address_private: 'Section 10, Block B, Mirpur',
+      latitude: 23.8069,
+      longitude: 90.3687,
+      donation_type: 'compensated',
+      availability: 'available',
+      public_consent: true,
+      password: 'password123',
+    },
+  });
+  assert.equal(d2.status, 201);
+
+  // 2. Public search from Dhaka Medical College (23.7257, 90.3976)
+  const searchNearby = await reqJson(
+    '/donors?blood_group=O%2B&hospital_lat=23.7257&hospital_lng=90.3976&max_km=20'
+  );
+  assert.equal(searchNearby.status, 200);
+  assert.equal(searchNearby.data.donors.length, 2);
+
+  // Nearest donor first (Dhanmondi is closer to DMCH than Mirpur 10)
+  assert.equal(searchNearby.data.donors[0].full_name, 'Karim Ahmed');
+  assert.equal(searchNearby.data.donors[1].full_name, 'Rahim Mia');
+  assert.ok(
+    searchNearby.data.donors[0].approx_distance_km <
+      searchNearby.data.donors[1].approx_distance_km
+  );
+
+  // Map privacy check: exact residential coords and private address MUST NOT be exposed
+  const publicDonor = searchNearby.data.donors[0];
+  assert.equal(publicDonor.full_address_private, undefined);
+  assert.equal(publicDonor.latitude, undefined);
+  assert.equal(publicDonor.longitude, undefined);
+  assert.ok(typeof publicDonor.approx_lat === 'number');
+  assert.ok(typeof publicDonor.approx_lng === 'number');
+  const offsetKm = haversineDistanceKm(
+    23.7461,
+    90.3742,
+    publicDonor.approx_lat,
+    publicDonor.approx_lng
+  );
+  assert.ok(offsetKm >= 0.2 && offsetKm <= 0.8, `Expected privacy offset, got ${offsetKm}`);
+
+  // 5 km filter excludes Mirpur 10 (~9.5 km away)
+  const within5km = await reqJson(
+    '/donors?blood_group=O%2B&hospital_lat=23.7257&hospital_lng=90.3976&max_km=5'
+  );
+  assert.equal(within5km.status, 200);
+  assert.equal(within5km.data.donors.length, 1);
+  assert.equal(within5km.data.donors[0].full_name, 'Karim Ahmed');
+
+  // 3. Submit Patient / Guardian request
+  const patientReq = await reqJson('/requests', {
+    method: 'POST',
+    body: {
+      full_name: 'Salma Begum',
+      phone: '01933333333',
+      whatsapp: '01933333333',
+      patient_name: 'Confidential Patient X',
+      required_blood_group: 'O+',
+      units_required: 2,
+      hospital_name: 'Dhaka Medical College Hospital',
+      division: 'Dhaka',
+      district: 'Dhaka',
+      upazila: 'Shahbagh',
+      hospital_address: 'Secretariat Rd, Dhaka 1000',
+      hospital_lat: 23.7257,
+      hospital_lng: 90.3976,
+      required_date: '2026-12-06',
+      required_time: '14:00',
+      disease_name: 'Dengue Fever',
+    },
+  });
+  assert.equal(patientReq.status, 201);
+  const reqId = patientReq.data.request.id as number;
+
+  // 4. Submit Emergency request and verify public privacy protection
+  const emgReq = await reqJson('/requests/emergency', {
+    method: 'POST',
+    body: {
+      patient_name: 'Private Emergency Patient',
+      contact_number: '01644444444',
+      blood_group: 'AB-',
+      units_required: 1,
+      hospital_name: 'Square Hospital',
+      hospital_location: 'Panthapath, Dhaka',
+      required_date: '2026-12-05',
+      required_time: '18:00',
+      additional_info: 'Urgent surgery',
+    },
+  });
+  assert.equal(emgReq.status, 201);
+
+  const publicReqs = await reqJson('/requests');
+  assert.equal(publicReqs.status, 200);
+  assert.equal(publicReqs.data.requests.length, 2);
+  for (const r of publicReqs.data.requests) {
+    assert.equal(r.patient_name, undefined, 'Public request must not expose patient_name');
+    assert.equal(r.disease_name, undefined, 'Public request must not expose disease_name');
+  }
+
+  // 5. Donor Dashboard: view incoming requests, accept request, log donation history, toggle availability
+  const incoming = await reqJson('/donors/me/requests', { token: donor1Token });
+  assert.equal(incoming.status, 200);
+  assert.ok(incoming.data.requests.length >= 1);
+
+  const respond = await reqJson(`/donors/me/requests/${reqId}/respond`, {
+    method: 'POST',
+    token: donor1Token,
+    body: { status: 'accepted', share_exact_location: true },
+  });
+  assert.equal(respond.status, 200);
+  assert.equal(respond.data.response.status, 'accepted');
+
+  const addHist = await reqJson('/donors/me/history', {
+    method: 'POST',
+    token: donor1Token,
+    body: {
+      donation_date: '2026-12-05',
+      hospital_name: 'Dhaka Medical College Hospital',
+      units: 1,
+    },
+  });
+  assert.equal(addHist.status, 201);
+
+  const markUnavailable = await reqJson('/donors/me', {
+    method: 'PUT',
+    token: donor1Token,
+    body: { availability: 'unavailable' },
+  });
+  assert.equal(markUnavailable.status, 200);
+  assert.equal(markUnavailable.data.donor.availability, 'unavailable');
+
+  // Unavailable donor must no longer appear in public search
+  const afterUnavailable = await reqJson('/donors?blood_group=O%2B');
+  assert.equal(afterUnavailable.data.donors.length, 1);
+  assert.equal(afterUnavailable.data.donors[0].full_name, 'Rahim Mia');
+
+  // 6. Admin Panel login, verify donor, remove fake request
+  const adminLogin = await reqJson('/auth/login', {
+    method: 'POST',
+    body: {
+      identifier: process.env.ADMIN_PHONE,
+      password: process.env.ADMIN_PASSWORD,
+    },
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token as string;
+
+  const verifyRes = await reqJson(`/admin/donors/${donor1Id}/verify`, {
+    method: 'PATCH',
+    token: adminToken,
+    body: { is_verified: true },
+  });
+  assert.equal(verifyRes.status, 200);
+  assert.equal(verifyRes.data.is_verified, true);
+
+  const removeReq = await reqJson(`/admin/requests/${emgReq.data.request.id}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(removeReq.status, 200);
+
+  const reqsAfterDelete = await reqJson('/requests');
+  assert.equal(reqsAfterDelete.data.requests.length, 1);
+});
+
+test('Sample test data seeding works cleanly for donor search', () => {
+  const db = getDb();
+  const before = (db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c;
+  assert.ok(before >= 1);
+  // Reset donors to verify seedSampleTestData populates 14 donors across Bangladesh
+  db.exec("DELETE FROM donors; DELETE FROM users WHERE role != 'admin';");
+  seedSampleTestData(db);
+  const after = (db.prepare('SELECT COUNT(*) as c FROM donors').get() as { c: number }).c;
+  assert.equal(after, 14);
+});
